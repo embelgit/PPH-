@@ -1,0 +1,5 @@
+board:
+  name: my_custom
+  vendor: embel
+  socs:
+    - name: nrf52832

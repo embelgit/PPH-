@@ -1,0 +1,6 @@
+if BOARD_MY_CUSTOM
+
+config BT_CTLR
+	default BT
+
+endif # BOARD_MY_CUSTOM

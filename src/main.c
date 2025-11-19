@@ -1,109 +1,210 @@
-/*
- * Copyright (c) 2024 Centro de Inovacao EDGE
- *
- * SPDX-License-Identifier: Apache-2.0
- */
-
-#include <zephyr/drivers/adc.h>
 #include <zephyr/kernel.h>
+#include <zephyr/device.h>
+#include <zephyr/drivers/adc.h>
+#include <zephyr/logging/log.h>
 
-/* ADC node from the devicetree. */
-#define ADC_NODE DT_ALIAS(adc0)
+LOG_MODULE_REGISTER(blood_loss_sensor, LOG_LEVEL_INF);
 
-/* Auxiliary macro to obtain channel vref, if available. */
-#define CHANNEL_VREF(node_id) DT_PROP_OR(node_id, zephyr_vref_mv, 0)
+/* ---------------- ADC Configuration ---------------- */
+#define ADC_NODE DT_NODELABEL(adc)
+#define ADC_RESOLUTION         12
+#define ADC_GAIN               ADC_GAIN_1_6
+#define ADC_REFERENCE          ADC_REF_INTERNAL
+#define ADC_ACQUISITION_TIME   ADC_ACQ_TIME_DEFAULT
+#define ADC_CHANNEL_ID         1
 
-/* Data of ADC device specified in devicetree. */
-static const struct device *adc = DEVICE_DT_GET(ADC_NODE);
-
-/* Data array of ADC channels for the specified ADC. */
-static const struct adc_channel_cfg channel_cfgs[] = {
-	DT_FOREACH_CHILD_SEP(ADC_NODE, ADC_CHANNEL_CFG_DT, (,))};
-
-/* Data array of ADC channel voltage references. */
-static uint32_t vrefs_mv[] = {DT_FOREACH_CHILD_SEP(ADC_NODE, CHANNEL_VREF, (,))};
-
-/* Get the number of channels defined on the DTS. */
-#define CHANNEL_COUNT ARRAY_SIZE(channel_cfgs)
-
-int main(void)
-{
-	int err;
-	uint32_t count = 0;
-	uint16_t channel_reading[CONFIG_SEQUENCE_SAMPLES][CHANNEL_COUNT];
-
-	/* Options for the sequence sampling. */
-	const struct adc_sequence_options options = {
-		.extra_samplings = CONFIG_SEQUENCE_SAMPLES - 1,
-		.interval_us = 0,
-	};
-
-	/* Configure the sampling sequence to be made. */
-	struct adc_sequence sequence = {
-		.buffer = channel_reading,
-		/* buffer size in bytes, not number of samples */
-		.buffer_size = sizeof(channel_reading),
-		.resolution = CONFIG_SEQUENCE_RESOLUTION,
-		.options = &options,
-	};
-
-	if (!device_is_ready(adc)) {
-		printf("ADC controller device %s not ready\n", adc->name);
-		return 0;
-	}
-
-	/* Configure channels individually prior to sampling. */
-	for (size_t i = 0U; i < CHANNEL_COUNT; i++) {
-		sequence.channels |= BIT(channel_cfgs[i].channel_id);
-		err = adc_channel_setup(adc, &channel_cfgs[i]);
-		if (err < 0) {
-			printf("Could not setup channel #%d (%d)\n", i, err);
-			return 0;
-		}
-		if (channel_cfgs[i].reference == ADC_REF_INTERNAL) {
-			vrefs_mv[i] = adc_ref_internal(adc);
-		}
-	}
-
-#ifndef CONFIG_COVERAGE
-	while (1) {
+#if defined(CONFIG_ADC_NRFX_SAADC)
+#define ADC_INPUT_POS SAADC_CH_PSELP_PSELP_AnalogInput1
 #else
-	for (int k = 0; k < 10; k++) {
+#define ADC_INPUT_POS 1
 #endif
-		printf("ADC sequence reading [%u]:\n", count++);
-		k_msleep(1000);
 
-		err = adc_read(adc, &sequence);
-		if (err < 0) {
-			printf("Could not read (%d)\n", err);
-			continue;
-		}
+static const struct device *adc_dev;
+static int16_t sample_buffer;
 
-		for (size_t channel_index = 0U; channel_index < CHANNEL_COUNT; channel_index++) {
-			int32_t val_mv;
+/* ---------------- Calibration Table ---------------- */
+#define CAL_POINTS 7
+static const int cal_adc[CAL_POINTS] = {3165, 2735, 2170, 1900, 1500, 1130, 970};
+static const float cal_ml[CAL_POINTS] = {0.0f, 2.0f, 6.0f, 10.0f, 14.0f, 16.0f, 20.0f};
 
-			printf("- %s, channel %" PRId32 ", %" PRId32 " sequence samples:\n",
-			       adc->name, channel_cfgs[channel_index].channel_id,
-			       CONFIG_SEQUENCE_SAMPLES);
-			for (size_t sample_index = 0U; sample_index < CONFIG_SEQUENCE_SAMPLES;
-			     sample_index++) {
+#define MAX_BLOOD_ML 20.0f
+#define SAMPLES_AVG 10
+#define SMOOTH_WINDOW 8
 
-				val_mv = channel_reading[sample_index][channel_index];
+static float smooth_buf[SMOOTH_WINDOW];
+static int smooth_idx = 0;
+static int smooth_filled = 0;
 
-				printf("- - %" PRId32, val_mv);
-				err = adc_raw_to_millivolts(vrefs_mv[channel_index],
-							    channel_cfgs[channel_index].gain,
-							    CONFIG_SEQUENCE_RESOLUTION, &val_mv);
+static struct adc_sequence sequence = {0};
 
-				/* conversion to mV may not be supported, skip if not */
-				if ((err < 0) || vrefs_mv[channel_index] == 0) {
-					printf(" (value in mV not available)\n");
-				} else {
-					printf(" = %" PRId32 "mV\n", val_mv);
-				}
-			}
-		}
-	}
+/* ---------------- ADC Averaging ---------------- */
+static int get_avg_adc(void)
+{
+    int sum = 0;
+    int ret;
+    int valid_samples = 0;
 
-	return 0;
+    for (int i = 0; i < SAMPLES_AVG; i++) {
+        ret = adc_read(adc_dev, &sequence);
+        if (ret != 0) {
+            LOG_WRN("ADC read error: %d", ret);
+            continue;
+        }
+
+        int val = sample_buffer;
+        if (val < 0) val = 0;
+        if (val > 4095) val = 4095;  // 12-bit max
+
+        sum += val;
+        valid_samples++;
+        k_msleep(5);
+    }
+
+    if (valid_samples == 0) {
+        return -1;
+    }
+
+    return sum / valid_samples;
+}
+
+/* ---------------- Linear Interpolation (ADC → mL) ---------------- */
+static float interp_adc_to_ml(int adc)
+{
+    // Handle out of range cases
+    if (adc >= cal_adc[0]) {
+        return cal_ml[0];  // Return 0.0 mL
+    }
+    if (adc <= cal_adc[CAL_POINTS - 1]) {
+        return cal_ml[CAL_POINTS - 1];  // Return max mL
+    }
+
+    // Linear interpolation between calibration points
+    for (int i = 0; i < CAL_POINTS - 1; i++) {
+        int a_hi = cal_adc[i];
+        int a_lo = cal_adc[i + 1];
+
+        if (adc <= a_hi && adc >= a_lo) {
+            float ml_hi = cal_ml[i];
+            float ml_lo = cal_ml[i + 1];
+
+            // Linear interpolation formula
+            float t = (float)(a_hi - adc) / (float)(a_hi - a_lo);
+            return ml_hi + t * (ml_lo - ml_hi);
+        }
+    }
+
+    // Fallback (should not reach here)
+    return 0.0f;
+}
+
+/* ---------------- Rolling Smoothing Filter ---------------- */
+static float smooth_ml(float new_val)
+{
+    smooth_buf[smooth_idx] = new_val;
+    smooth_idx = (smooth_idx + 1) % SMOOTH_WINDOW;
+
+    if (smooth_filled < SMOOTH_WINDOW) {
+        smooth_filled++;
+    }
+
+    float sum = 0.0f;
+    for (int i = 0; i < smooth_filled; i++) {
+        sum += smooth_buf[i];
+    }
+
+    return sum / (float)smooth_filled;
+}
+
+/* ---------------- Initialization Function ---------------- */
+static int init_adc(void)
+{
+    int ret;
+
+    adc_dev = DEVICE_DT_GET(ADC_NODE);
+    if (!device_is_ready(adc_dev)) {
+        LOG_ERR("ADC device not ready");
+        return -1;
+    }
+
+    struct adc_channel_cfg channel_cfg = {
+        .gain             = ADC_GAIN,
+        .reference        = ADC_REFERENCE,
+        .acquisition_time = ADC_ACQUISITION_TIME,
+        .channel_id       = ADC_CHANNEL_ID,
+#if defined(CONFIG_ADC_NRFX_SAADC)
+        .input_positive   = ADC_INPUT_POS,
+#endif
+    };
+
+    ret = adc_channel_setup(adc_dev, &channel_cfg);
+    if (ret != 0) {
+        LOG_ERR("ADC channel setup failed: %d", ret);
+        return ret;
+    }
+
+    // Initialize ADC sequence structure
+    sequence.channels    = BIT(ADC_CHANNEL_ID);
+    sequence.buffer      = &sample_buffer;
+    sequence.buffer_size = sizeof(sample_buffer);
+    sequence.resolution  = ADC_RESOLUTION;
+    sequence.oversampling = 0;
+    sequence.calibrate = false;
+
+    LOG_INF("ADC initialized successfully");
+    return 0;
+}
+
+/* ---------------- Main Function ---------------- */
+void main(void)
+{
+    int ret;
+
+    LOG_INF("=== PPH Cushion Pad Blood Loss Sensor ===");
+    LOG_INF("Initializing...");
+
+    // Initialize ADC
+    ret = init_adc();
+    if (ret != 0) {
+        LOG_ERR("Failed to initialize ADC, halting");
+        return;
+    }
+
+    // Initialize smoothing buffer
+    for (int i = 0; i < SMOOTH_WINDOW; i++) {
+        smooth_buf[i] = 0.0f;
+    }
+
+    LOG_INF("System ready. Starting measurements...");
+    k_msleep(100);
+
+    while (1) {
+        /* --- Read ADC (averaged) --- */
+        int adc_val = get_avg_adc();
+        if (adc_val < 0) {
+            LOG_WRN("Failed to read ADC");
+            k_msleep(500);
+            continue;
+        }
+
+        /* --- Convert ADC → mL --- */
+        float raw_ml = interp_adc_to_ml(adc_val);
+
+        /* --- Apply smoothing filter --- */
+        float blood_ml = smooth_ml(raw_ml);
+
+        // Clamp values to valid range
+        if (blood_ml < 0.0f) blood_ml = 0.0f;
+        if (blood_ml > MAX_BLOOD_ML) blood_ml = MAX_BLOOD_ML;
+
+        // Format output
+        int blood_int = (int)blood_ml;
+        int blood_frac = (int)((blood_ml - (float)blood_int) * 100.0f);
+
+        // Log results
+        LOG_INF("Blood Loss: %d.%02d mL | ADC: %d | Raw: %d.%02d mL", 
+                blood_int, blood_frac, adc_val,
+                (int)raw_ml, (int)((raw_ml - (int)raw_ml) * 100.0f));
+
+        k_msleep(300);
+    }
 }
